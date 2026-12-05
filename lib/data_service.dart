@@ -13,6 +13,11 @@ import 'models.dart';
 ///      the major leagues. Fresh results overlay the seed; when the device
 ///      is offline or a competition has no feed, the seed is used as-is.
 ///      Scores are never invented: anything unparsable is dropped.
+///   3. ESPN summary endpoint (per-match scorers, stats, lineups),
+///      ESPN apis/v2 standings and ESPN statistics (top scorers).
+///      All three were verified working at build time (5 Dec 2026);
+///      a league the endpoint does not cover returns null and the UI
+///      shows an honest "not available" state.
 
 class SeedData {
   const SeedData({
@@ -72,6 +77,16 @@ class FootballRepository {
   SeedData? _seed;
   DateTime? _espnFetchedAt;
   List<FootballMatch> _espnMatches = const [];
+  final Map<String, MatchDetailData> _detailCache = {};
+  final Map<String, (List<StandingEntry>, DateTime)> _standingsCache = {};
+  final Map<String, (List<ScorerEntry>, DateTime)> _scorersCache = {};
+
+  String? _espnSlugFor(String leagueKey) {
+    for (final c in kCompetitions) {
+      if (c.key == leagueKey) return c.espnSlug;
+    }
+    return null;
+  }
 
   Future<SeedData> loadSeed() async {
     final cached = _seed;
@@ -156,6 +171,11 @@ class FootballRepository {
             prediction: s.prediction,
             myPick: s.myPick,
             source: 'espn',
+            homeEspnId: f.homeEspnId,
+            awayEspnId: f.awayEspnId,
+            homeEn: f.homeEn,
+            awayEn: f.awayEn,
+            espnEventId: f.espnEventId,
           );
           replaced = true;
           break;
@@ -195,13 +215,119 @@ class FootballRepository {
 
     return team(a.home, b.home) && team(a.away, b.away);
   }
-}
 
-/// Formats a kickoff time for display (device local time, Cairo for Nora).
-String formatKickoff(DateTime? startsAt) {
-  if (startsAt == null) return 'الموعد غير منشور';
-  final local = startsAt.toLocal();
-  final hh = local.hour.toString().padLeft(2, '0');
-  final mm = local.minute.toString().padLeft(2, '0');
-  return '${local.day}/${local.month} • $hh:$mm';
+  /// Per-match depth (scorers, stats, lineups) from the ESPN summary
+  /// endpoint. Returns null when the match never surfaced on ESPN or
+  /// the endpoint does not provide the data — the UI then shows an
+  /// honest "not available" state.
+  Future<MatchDetailData?> fetchMatchDetail(FootballMatch match) async {
+    final eventId = match.espnEventId;
+    final slug = _espnSlugFor(match.leagueKey);
+    if (eventId == null || slug == null) return null;
+    final key = '${match.leagueKey}:$eventId';
+    final cached = _detailCache[key];
+    if (cached != null) return cached;
+    try {
+      final uri = Uri.parse(
+        'https://site.api.espn.com/apis/site/v2/sports/soccer/$slug/summary?event=$eventId',
+      );
+      final res = await http.get(uri).timeout(const Duration(seconds: 10));
+      if (res.statusCode != 200) return null;
+      final json = jsonDecode(res.body) as Map<String, dynamic>;
+      final data = MatchDetailData.fromEspnSummary(
+        json,
+        match.homeEspnId,
+        match.awayEspnId,
+      );
+      _detailCache[key] = data;
+      return data;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// League standings from the ESPN apis/v2 standings endpoint
+  /// (verified working 5 Dec 2026 for eng.1). Returns null when the
+  /// league has no standings feed (e.g. some leagues answer 404).
+  Future<List<StandingEntry>?> fetchStandings(String leagueKey) async {
+    final slug = _espnSlugFor(leagueKey);
+    if (slug == null) return null;
+    final now = DateTime.now();
+    final cached = _standingsCache[leagueKey];
+    if (cached != null && now.difference(cached.$2).inMinutes < 30) {
+      return cached.$1;
+    }
+    try {
+      final uri = Uri.parse(
+        'https://site.api.espn.com/apis/v2/sports/soccer/$slug/standings',
+      );
+      final res = await http.get(uri).timeout(const Duration(seconds: 10));
+      if (res.statusCode != 200) return null;
+      final json = jsonDecode(res.body) as Map<String, dynamic>;
+      final children = json['children'] as List? ?? const [];
+      if (children.isEmpty) return null;
+      final standings = (children.first as Map)['standings'] as Map?;
+      final entries = standings?['entries'] as List? ?? const [];
+      final out = entries
+          .map((e) => StandingEntry.fromEspnJson(e as Map<String, dynamic>))
+          .where((e) => e.team.isNotEmpty)
+          .toList();
+      if (out.isEmpty) return null;
+      _standingsCache[leagueKey] = (out, now);
+      return out;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// Top scorers from the ESPN statistics endpoint (verified working
+  /// 5 Dec 2026 for eng.1 — goals category, 50 leaders). Returns null
+  /// when the league has no statistics feed (egy.1 answers 400).
+  Future<List<ScorerEntry>?> fetchTopScorers(String leagueKey) async {
+    final slug = _espnSlugFor(leagueKey);
+    if (slug == null) return null;
+    final now = DateTime.now();
+    final cached = _scorersCache[leagueKey];
+    if (cached != null && now.difference(cached.$2).inMinutes < 30) {
+      return cached.$1;
+    }
+    try {
+      final uri = Uri.parse(
+        'https://site.api.espn.com/apis/site/v2/sports/soccer/$slug/statistics',
+      );
+      final res = await http.get(uri).timeout(const Duration(seconds: 10));
+      if (res.statusCode != 200) return null;
+      final json = jsonDecode(res.body) as Map<String, dynamic>;
+      final stats = json['stats'] as List? ?? const [];
+      Map<String, dynamic>? goalsCategory;
+      for (final c in stats) {
+        final m = c as Map<String, dynamic>;
+        final leaders = m['leaders'] as List? ?? const [];
+        if (leaders.isEmpty) continue;
+        final first = leaders.first as Map<String, dynamic>;
+        final fstats = first['statistics'] as List? ?? const [];
+        if (fstats.any((s) => (s as Map)['name'] == 'totalGoals')) {
+          goalsCategory = m;
+          break;
+        }
+      }
+      goalsCategory ??=
+          stats.isNotEmpty ? stats.first as Map<String, dynamic> : null;
+      if (goalsCategory == null) return null;
+      final leaders = goalsCategory['leaders'] as List? ?? const [];
+      final out = <ScorerEntry>[];
+      for (var i = 0; i < leaders.length && i < 10; i++) {
+        out.add(ScorerEntry.fromEspnLeader(
+          leaders[i] as Map<String, dynamic>,
+          i + 1,
+        ));
+      }
+      final filtered = out.where((e) => e.player.isNotEmpty).toList();
+      if (filtered.isEmpty) return null;
+      _scorersCache[leagueKey] = (filtered, now);
+      return filtered;
+    } catch (_) {
+      return null;
+    }
+  }
 }

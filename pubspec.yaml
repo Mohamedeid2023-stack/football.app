@@ -1,7 +1,7 @@
 name: football_app
 description: "نتائج وتحليلات وتوقعات كرة القدم — تطبيق موبايل عربي احترافي."
 publish_to: 'none'
-version: 1.0.0+1
+version: 1.1.0+2
 
 environment:
   sdk: ^3.14.0
@@ -12,6 +12,9 @@ dependencies:
   flutter_localizations:
     sdk: flutter
   http: ^1.2.0
+  shared_preferences: ^2.3.3
+  xml: ^6.5.0
+  url_launcher: ^6.3.0
   cupertino_icons: ^1.0.8
 
 dev_dependencies:
