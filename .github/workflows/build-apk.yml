@@ -33,7 +33,7 @@ jobs:
           cp /tmp/icon_template/web/favicon.png web/favicon.png || true
           cp /tmp/icon_template/web/icons/*.png web/icons/ || true
       - run: flutter pub get
-      - run: flutter build apk --debug
+      - run: flutter build apk --release
       - uses: actions/upload-artifact@v4
         with:
           name: app-debug-apk
